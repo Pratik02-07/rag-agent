@@ -1,6 +1,6 @@
 services:
   backend:
-    build: null
+    build: !reset null
     image: ${REGISTRY:-docker.io/pratik0207}/rag-backend:${IMAGE_TAG:-latest}
     environment:
       OLLAMA_BASE_URL: http://ollama:11434
@@ -10,7 +10,7 @@ services:
       DATA_PATH: /app/data
 
   frontend:
-    build: null
+    build: !reset null
     image: ${REGISTRY:-docker.io/pratik0207}/rag-frontend:${IMAGE_TAG:-latest}
     environment:
       BACKEND_URL: http://backend:5000

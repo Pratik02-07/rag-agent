@@ -5,7 +5,7 @@ services:
     container_name: rag-backend
     restart: unless-stopped
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
     environment:
       OLLAMA_BASE_URL: http://ollama:11434
       OLLAMA_MODEL: gemma2:2b
@@ -35,7 +35,7 @@ services:
     container_name: rag-frontend
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       BACKEND_URL: http://backend:5000
     depends_on:
@@ -48,8 +48,7 @@ services:
     image: ollama/ollama:latest
     container_name: ollama
     restart: unless-stopped
-    ports:
-      - "11434:11434"
+    # Only the backend needs the Ollama API, via ollama:11434 on rag-network.
     volumes:
       - ollama-data:/root/.ollama
     environment:

@@ -15,16 +15,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY requirements.txt ./
 
-# Install python packages and remove unused heavy packages/bloat
-RUN pip install --no-cache-dir -r requirements.txt && \
-    pip uninstall -y kubernetes && \
-    find /usr/local/lib/python3.11/site-packages -type d -name "tests" -exec rm -rf {} + 2>/dev/null || true && \
-    find /usr/local/lib/python3.11/site-packages -type d -name "test" -exec rm -rf {} + 2>/dev/null || true && \
-    find /usr/local/lib/python3.11/site-packages -name "*.pyc" -delete && \
-    find /usr/local/lib/python3.11/site-packages -name "*.pyo" -delete && \
-    rm -rf /usr/local/lib/python3.11/site-packages/pip* \
-           /usr/local/lib/python3.11/site-packages/setuptools* \
-           /usr/local/lib/python3.11/site-packages/wheel*
+# Keep required dependencies and package metadata for runtime scanning.
+# Never mask an installation error with a best-effort cleanup command.
+RUN pip install --no-cache-dir --no-compile -r requirements.txt && \
+    pip check && \
+    find /usr/local/lib/python3.11/site-packages -type d \( -name tests -o -name test \) -prune -exec rm -rf {} + && \
+    find /usr/local/lib/python3.11/site-packages -name "*.py[co]" -delete
 
 # ==========================================
 # Stage 2: Runner (Clean minimal runtime)
@@ -40,11 +36,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY --from=builder /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
 
-# Ensure runtime directories exist
-RUN mkdir -p /app/data /app/chroma
+# Create a non-root user and ensure runtime directories exist
+RUN useradd -m -u 1000 appuser && \
+    mkdir -p /app/data /app/chroma && \
+    chown -R appuser:appuser /app
 
 # Copy application files (respecting .dockerignore)
-COPY . .
+COPY --chown=appuser:appuser . .
+
+USER appuser
 
 EXPOSE 5000
 

@@ -1,88 +1,136 @@
-name: Security Scan & Push to Docker Hub
+name: Scan, publish and deploy RAG Agent
 
 on:
   push:
     branches: ["main"]
     tags: ["*"]
+  pull_request:
+    branches: ["main"]
   workflow_dispatch:
     inputs:
       tagname:
-        description: "Docker image tag (e.g. 1.0.1, latest)"
+        description: "Optional Docker tag (e.g. 1.0.1)"
         required: false
         default: ""
 
-env:
-  VERSION_PREFIX: "1.0"
+permissions:
+  contents: read
+
+concurrency:
+  group: rag-agent-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  security-scan:
-    name: Security Vulnerability Scan
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Run Trivy security scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: "fs"
-          scan-ref: "./be-rag"
-          severity: "CRITICAL,HIGH"
-          ignore-unfixed: true
-          exit-code: "1"
-
   build-and-push:
-    name: Build & Push to Docker Hub
-    needs: security-scan
     runs-on: ubuntu-latest
-
+    timeout-minutes: 45
+    outputs:
+      release: ${{ steps.publish.outputs.release }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Test deployment logic and Compose configuration
+        run: |
+          python3 -m unittest discover -s tests -b
+          bash tests/release.sh
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
+        with:
+          version: v0.70.0
+
+      - name: Scan frontend and backend dependencies
+        run: python3 scripts/scan.py dependencies
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build backend locally
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ./be-rag
+          platforms: linux/amd64
+          load: true
+          tags: rag-backend:ci
+          cache-from: type=gha,scope=rag-backend
+          cache-to: type=gha,mode=max,scope=rag-backend
+
+      - name: Build frontend locally
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ./Fe-rag
+          platforms: linux/amd64
+          build-args: BACKEND_URL=http://backend:5000
+          load: true
+          tags: rag-frontend:ci
+          cache-from: type=gha,scope=rag-frontend
+          cache-to: type=gha,mode=max,scope=rag-frontend
+
+      - name: Scan both Docker images before publishing
+        run: python3 scripts/scan.py images
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Determine Tag
-        id: meta
+      - name: Publish the scanned images without rebuilding
+        if: github.event_name != 'pull_request'
+        id: publish
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tagname }}
         run: |
-          if [ -n "${{ github.event.inputs.tagname }}" ]; then
-            TAG="${{ github.event.inputs.tagname }}"
-          elif [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG="${{ github.ref_name }}"
-          else
-            TAG="${{ env.VERSION_PREFIX }}.${{ github.run_number }}"
+          tag="${INPUT_TAG:-1.0.$GITHUB_RUN_NUMBER}"
+          if [[ -z "$INPUT_TAG" && "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
           fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ || "$tag" == release-* ]]; then
+            echo "Invalid or reserved image tag" >&2
+            exit 1
+          fi
 
-      - name: Build and push backend
-        uses: docker/build-push-action@v6
+          release="release-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tags=("$tag")
+          if [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == push ]]; then
+            tags=("$release" "$tag" latest)
+          fi
+          for version in "${tags[@]}"; do
+            for repository in rag-backend rag-frontend rag-agent; do
+              source="$repository"
+              if [[ "$source" == rag-agent ]]; then source=rag-backend; fi
+              destination="pratik0207/$repository:$version"
+              docker tag "$source:ci" "$destination"
+              docker push "$destination"
+            done
+          done
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+  deploy-ec2:
+    needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          context: ./be-rag
-          push: true
-          tags: |
-            docker.io/pratik0207/rag-agent:${{ steps.meta.outputs.tag }}
-            docker.io/pratik0207/rag-agent:latest
-            docker.io/pratik0207/rag-backend:${{ steps.meta.outputs.tag }}
-            docker.io/pratik0207/rag-backend:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          persist-credentials: false
 
-      - name: Build and push frontend
-        uses: docker/build-push-action@v6
+      - name: Assume AWS deployment role via OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          context: ./Fe-rag
-          push: true
-          tags: |
-            docker.io/pratik0207/rag-frontend:${{ steps.meta.outputs.tag }}
-            docker.io/pratik0207/rag-frontend:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
 
-
+      - name: Deploy to EC2 and verify the release or rollback
+        env:
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.release }}
+        run: python3 scripts/deploy_ec2.py

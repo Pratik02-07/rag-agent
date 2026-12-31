@@ -3,6 +3,20 @@
 # RAG Agent deployment script for Linux EC2 hosts and macOS.
 set -Eeuo pipefail
 
+release=false
+release_pattern='^release-[a-f0-9]{40}-[0-9]+-[0-9]+$'
+case "${1:-}" in
+	--release|--activate)
+		release=true
+		[[ "${IMAGE_TAG:-}" =~ $release_pattern ]] || {
+			echo "A CI release tag is required in IMAGE_TAG" >&2
+			exit 1
+		}
+		;;
+	"") ;;
+	*) echo "Usage: bash rag_deploy.sh [--release]" >&2; exit 1 ;;
+esac
+
 REPO_URL="${REPO_URL:-https://github.com/Pratik02-07/rag-agent.git}"
 MIN_FREE_GB="${MIN_FREE_GB:-0}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -268,29 +282,99 @@ check_project() {
 }
 
 compose() {
-	if docker compose version >/dev/null 2>&1; then
+	if [ "$release" = true ]; then
+		docker compose -p rag-agent -f docker-compose.yml -f docker-compose.prod.yml "$@"
+	elif docker compose version >/dev/null 2>&1; then
 		docker compose "$@"
 	else
 		docker-compose "$@"
 	fi
 }
 
+# Run each activation in its own shell. A failed command, explicit exit, or
+# timeout must reach the controller even when Bash disables errexit in an if.
+activate_release() {
+	local root=$1 tag=$2
+	IMAGE_TAG="$tag" timeout --kill-after=15s 900s bash "$root/$tag/rag_deploy.sh" --activate
+}
+
+check_recovery_images() (
+	cd -- "$1/$2"
+	export IMAGE_TAG="$2"
+	local images image
+	images="$(compose config --images)"
+	[[ -n "$images" ]] || fail "No images found for rollback."
+	while IFS= read -r image; do
+		docker image inspect "$image" >/dev/null 2>&1 ||
+			fail "Missing cached rollback image $image. Restore it before deploying."
+	done <<< "$images"
+)
+
+release_with_rollback() {
+	local release_root marker previous="" file status
+	release_root="$(dirname -- "$SCRIPT_DIR")"
+	marker="$release_root/last-healthy"
+	[[ "$SCRIPT_DIR" == "$release_root/$IMAGE_TAG" ]] || fail "Use the release directory for $IMAGE_TAG."
+	if [[ -e "$marker" ]]; then
+		previous="$(cat -- "$marker")"
+		[[ "$previous" =~ $release_pattern ]] || fail "Invalid last-healthy release tag."
+		for file in rag_deploy.sh docker-compose.yml docker-compose.prod.yml; do
+			[[ -f "$release_root/$previous/$file" ]] || fail "Missing rollback file: $previous/$file"
+		done
+		check_recovery_images "$release_root" "$previous"
+	fi
+
+	# Finish preflight before changing any running container. Recovery uses
+	# cached images only, even if Docker Hub becomes unreachable mid-rollout.
+	compose config --quiet
+	log "Pulling published release $IMAGE_TAG..."
+	compose pull backend frontend
+	docker image inspect ollama/ollama:latest >/dev/null 2>&1 || compose pull ollama
+
+	if activate_release "$release_root" "$IMAGE_TAG"; then
+		# Both paths are on the same filesystem. Never publish a partial tag.
+		if printf '%s\n' "$IMAGE_TAG" > "$marker.next" && mv -f -- "$marker.next" "$marker"; then
+			success "Recorded healthy release $IMAGE_TAG."
+			return 0
+		fi
+		printf '[ERROR] Could not record the healthy release.\n' >&2
+		status=1
+	else
+		status=$?
+	fi
+
+	printf '[ERROR] Release %s failed (exit %s).\n' "$IMAGE_TAG" "$status" >&2
+	if [[ -z "$previous" || "$previous" == "$IMAGE_TAG" ]]; then
+		printf 'ROLLBACK_UNAVAILABLE No earlier healthy release.\n' >&2
+	elif activate_release "$release_root" "$previous"; then
+		printf 'ROLLBACK_SUCCEEDED Restored and verified %s\n' "$previous" >&2
+	else
+		printf 'ROLLBACK_FAILED Could not restore %s. Check the host immediately.\n' "$previous" >&2
+	fi
+	# A successful recovery must not mark the failed candidate as deployed.
+	exit "$status"
+}
+
 deploy() {
-	log "Building Docker images..."
-	compose build
-	success "Docker images built successfully."
+	local up_args=(-d --no-build)
+	if [ "$release" = true ]; then
+		up_args+=(--pull never)
+	else
+		log "Building Docker images..."
+		compose build
+		success "Docker images built successfully."
+	fi
 
 	log "Starting Ollama..."
-	compose up -d ollama
+	compose up "${up_args[@]}" ollama
 	wait_for_ollama
 	provision_ollama_models
 
 	log "Starting RAG Agent containers..."
-	compose up -d backend
+	compose up "${up_args[@]}" backend
 	wait_for_http "Backend" "http://127.0.0.1:5000/health/live" 60
-	compose up -d frontend
+	compose up "${up_args[@]}" frontend
 	wait_for_http "Frontend" "http://127.0.0.1:3000/" 60
-	check_backend_health
 	success "Docker Compose started."
 }
 
@@ -341,7 +425,7 @@ provision_ollama_models() {
 
 check_backend_health() {
 	log "Checking backend health..."
-	if ! curl --fail --silent --show-error --max-time 30 http://localhost:5000/api/health; then
+	if ! curl --fail --silent --show-error --max-time 30 http://127.0.0.1:5000/api/health; then
 		printf '\n'
 		fail "Backend health check failed. Check the backend and Ollama container logs."
 	fi
@@ -379,18 +463,36 @@ check_nginx_proxy() {
 	if ! curl --fail --silent --show-error --max-time 10 http://127.0.0.1/ >/dev/null; then
 		fail "Nginx is not serving the frontend at http://127.0.0.1/. Check the Nginx configuration and frontend logs."
 	fi
-	success "Nginx is serving the frontend on port 80."
+	if ! curl --fail --silent --show-error --max-time 30 http://127.0.0.1/api/health | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+		fail "Nginx is not serving a healthy backend at /api/health."
+	fi
+	success "Nginx is serving the frontend and a healthy API on port 80."
 }
 
-detect_os
-install_git
-install_docker
-install_docker_compose
-install_nginx
-check_disk_space
-clone_repository
-check_project
-configure_nginx
+if [ "$release" = true ]; then
+	# Unattended releases use an existing host. Never modify its OS or Nginx sites.
+	cd -- "$SCRIPT_DIR"
+	if [[ "$1" == --release ]]; then
+		docker compose version >/dev/null
+		command_exists curl || fail "curl is required."
+		command_exists timeout || fail "GNU timeout is required."
+		command_exists nginx || fail "Configure Nginx before the first release."
+		nginx -t
+		check_disk_space
+		release_with_rollback
+		exit 0
+	fi
+else
+	detect_os
+	install_git
+	install_docker
+	install_docker_compose
+	install_nginx
+	check_disk_space
+	clone_repository
+	check_project
+	configure_nginx
+fi
 deploy
 check_containers
 check_backend_health

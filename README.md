@@ -1,6 +1,6 @@
 # RAG AI Agent
 
-[![Security Scan & Push to Docker Hub](https://github.com/Pratik02-07/rag-agent/actions/workflows/deploy-dockerhub.yml/badge.svg)](https://github.com/Pratik02-07/rag-agent/actions/workflows/deploy-dockerhub.yml)
+[![Scan, publish and deploy](https://github.com/Pratik02-07/rag-agent/actions/workflows/deploy-dockerhub.yml/badge.svg)](https://github.com/Pratik02-07/rag-agent/actions/workflows/deploy-dockerhub.yml)
 
 A full-stack application that enables users to upload PDF documents and interact with them through a chat interface using Retrieval-Augmented Generation (RAG) technology.
 
@@ -8,12 +8,17 @@ A full-stack application that enables users to upload PDF documents and interact
 
 ## Table of Contents
 - [Overview](#overview)
+- [Deployment architecture](#deployment-architecture)
+  - [EC2 services](#ec2-services)
+  - [Release and rollback](#release-and-rollback)
 - [Features](#features)
 - [Tech Stack](#tech-stack)
 - [Project Structure](#project-structure)
 - [Getting Started](#getting-started)
   - [Prerequisites](#prerequisites)
   - [Docker Setup](#docker-setup)
+  - [CI and EC2 deployment](#ci-and-ec2-deployment)
+  - [Automatic rollback](#automatic-rollback)
   - [API](#api)
 
 
@@ -22,6 +27,58 @@ A full-stack application that enables users to upload PDF documents and interact
 RAG AI Agent combines the power of Retrieval-Augmented Generation (RAG) with an intuitive interface, enabling users to upload PDF documents and interact with them through natural, conversational queries. By leveraging advanced embeddings, intelligent document retrieval, and AI-powered generation, it delivers accurate, context-aware responses grounded in the source material.
 
 ---
+
+## Deployment architecture
+
+The diagram above shows how the app indexes PDFs and answers questions.
+The following diagrams show where the services run and how a release reaches EC2.
+
+### EC2 services
+
+Nginx receives browser traffic on the EC2 host. Only host processes can reach
+the published UI and API ports. Ollama stays on the Docker network.
+
+```mermaid
+flowchart TD
+    user["Browser"] -->|HTTP| proxy
+    subgraph ec2["AWS EC2"]
+        proxy["Nginx · port 80"]
+        subgraph stack["Docker Compose · rag-network"]
+            ui["Next.js · 3000"]
+            api["Flask and Gunicorn · 5000"]
+            model["Ollama · 11434"]
+        end
+        proxy -->|"/"| ui
+        proxy -->|"/api/"| api
+        api -->|"Embeddings and answers"| model
+        api --> files[("Uploaded PDFs")]
+        api --> indexdb[("ChromaDB index")]
+        model --> weights[("Model files")]
+    end
+```
+
+### Release and rollback
+
+Only a push to `main` starts an EC2 deployment. Earlier failures stop the
+pipeline before it replaces any containers.
+
+```mermaid
+flowchart TD
+    git["Push to main"] --> tests["GitHub Actions · tests and Trivy dependency scans"]
+    tests --> build["Buildx · build and scan both images with Trivy"]
+    build --> hub["Docker Hub · publish a versioned image pair"]
+    hub --> ssm["GitHub OIDC · AWS Systems Manager"]
+    ssm --> prepare["EC2 · validate configuration and pull both images"]
+    prepare --> start["Start the candidate with Docker Compose"]
+    start --> check{"Startup and health checks pass?"}
+    check -->|Yes| save["Record the healthy release"]
+    check -->|No| known{"Earlier healthy release available?"}
+    known -->|Yes| restore["Restore cached images and previous Compose files"]
+    restore --> recheck{"Recovery checks pass?"}
+    recheck -->|Yes| recovered["Previous release serving · deployment failed"]
+    known -->|No| inspect["Deployment failed · inspect EC2"]
+    recheck -->|No| inspect
+```
 
 ## Features
 
@@ -71,9 +128,11 @@ rag-agent/
 ```
 
 
+## Getting Started
+
 ### Prerequisites
 
-- Docker Desktop or Docker Engine with Docker Compose
+- Docker Desktop or Docker Engine 28+ with Compose v2.24.4 or newer
 - At least 8 GB RAM is recommended for CPU-based Ollama inference
 - At least 30 GB of available disk space for images, models, PDFs, and ChromaDB
 
@@ -89,16 +148,16 @@ docker compose up -d --build
 ```
 
 #### Option B: Run Using Pre-Built Docker Hub Images
-Pre-built and security-scanned images are published to Docker Hub automatically:
+The workflow publishes the application images after the dependency and image checks pass.
 
 | Service | Docker Hub Image | Port |
 | :--- | :--- | :--- |
-| **Backend** | `docker pull pratik0207/rag-agent:latest` | `5000` |
+| **Backend** | `docker pull pratik0207/rag-backend:latest` | `5000` |
 | **Frontend** | `docker pull pratik0207/rag-frontend:latest` | `3000` |
 
 To run the production stack directly with pre-built images:
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --pull always --no-build
 ```
 
 #### Model Provisioning
@@ -109,7 +168,9 @@ docker exec -it ollama ollama pull gemma2:2b
 docker exec -it ollama ollama pull nomic-embed-text
 ```
 
-Open the application at [http://localhost:3000](http://localhost:3000).
+Open the application at [http://127.0.0.1:3000](http://127.0.0.1:3000) on the Docker host.
+The UI and API bind to loopback only. Ollama is reachable inside the Compose network as
+`http://ollama:11434` and has no published host port. Host Nginx forwards `/` and `/api/`.
 
 Check service and backend health:
 
@@ -146,6 +207,22 @@ The named volumes preserve uploaded PDFs, ChromaDB, and Ollama models:
 - `ollama-data`
 
 Do not use `docker compose down -v` unless you intentionally want to delete all persistent application data.
+
+### CI and EC2 deployment
+
+[GitHub Actions](.github/workflows/deploy-dockerhub.yml) runs delivery tests and uses
+Trivy to check the npm lockfile and pinned Python dependencies. Buildx loads both
+Linux AMD64 images locally with separate caches. Trivy then scans each final image,
+including installed dependencies. Missing package inventories, scanner errors and
+fixable HIGH or CRITICAL vulnerabilities prevent publishing. Keep the Python pins
+in sync with tested versions whenever dependencies change.
+
+| Event | Scan and build | Docker Hub | EC2 |
+| --- | --- | --- | --- |
+| Pull request to `main` | Yes | No | No |
+| Git tag or manual run | Yes | Supplied or generated tag | No |
+| Push to `main` | Yes | Release tag, version and `latest` | Automatic after publishing |
+
 
 ### API
 
