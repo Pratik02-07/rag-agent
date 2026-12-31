@@ -32,6 +32,9 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+# Remove vulnerable distributions from the base image before copying fixed versions.
+RUN pip uninstall -y jaraco.context wheel
+
 # Copy python libraries and binaries from builder
 COPY --from=builder /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin

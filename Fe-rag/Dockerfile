@@ -1,5 +1,5 @@
 # ---------- Dependencies ----------
-FROM node:20-alpine AS deps
+FROM node:24-alpine AS deps
 # Check https://github.com to understand why libc6-compat might be needed.
 RUN apk add --no-cache libc6-compat
 WORKDIR /app
@@ -8,7 +8,7 @@ COPY package*.json ./
 RUN npm ci
 
 # ---------- Build ----------
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 WORKDIR /app
 
 ARG BACKEND_URL
@@ -20,12 +20,18 @@ COPY . .
 RUN npm run build
 
 # ---------- Production ----------
-FROM node:20-alpine AS runner
+FROM node:24-alpine AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
 # Disable Next.js telemetry data collection during runtime if desired
 ENV NEXT_TELEMETRY_DISABLED=1
+
+# Refresh Alpine packages and drop npm tooling that the runtime does not need.
+RUN apk upgrade --no-cache && \
+    rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack && \
+    rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+      /usr/local/bin/yarn /usr/local/bin/yarnpkg /usr/local/bin/pnpm
 
 # Create a non-root system user for security
 RUN addgroup --system --gid 1001 nodejs
