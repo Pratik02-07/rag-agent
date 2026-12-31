@@ -36,8 +36,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY --from=builder /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
 
-# Ensure the final image has the patched distributions from requirements.txt.
-RUN pip install --no-cache-dir --no-compile --force-reinstall \
+# Remove any stale or duplicate metadata copied from the base image before installing the patched versions.
+RUN rm -rf /usr/local/lib/python3.11/site-packages/jaraco.context-*.dist-info \
+      /usr/local/lib/python3.11/site-packages/jaraco_context-*.dist-info \
+      /usr/local/lib/python3.11/site-packages/wheel-*.dist-info && \
+    pip install --no-cache-dir --no-compile --force-reinstall \
       jaraco.context==6.1.0 wheel==0.46.2 && \
     python -c "from importlib.metadata import version; assert version('jaraco.context') == '6.1.0'; assert version('wheel') == '0.46.2'"
 
