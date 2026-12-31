@@ -32,17 +32,23 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+# Remove package trees from the base image so copied builder packages cannot leave stale metadata behind.
+RUN rm -rf /usr/local/lib/python3.11/site-packages/setuptools \
+      /usr/local/lib/python3.11/site-packages/setuptools-*.dist-info \
+      /usr/local/lib/python3.11/site-packages/wheel \
+      /usr/local/lib/python3.11/site-packages/wheel-*.dist-info \
+      /usr/local/lib/python3.11/site-packages/jaraco \
+      /usr/local/lib/python3.11/site-packages/jaraco.context-*.dist-info \
+      /usr/local/lib/python3.11/site-packages/jaraco_context-*.dist-info
+
 # Copy python libraries and binaries from builder
 COPY --from=builder /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
 
-# Remove any stale or duplicate metadata copied from the base image before installing the patched versions.
-RUN rm -rf /usr/local/lib/python3.11/site-packages/jaraco.context-*.dist-info \
-      /usr/local/lib/python3.11/site-packages/jaraco_context-*.dist-info \
-      /usr/local/lib/python3.11/site-packages/wheel-*.dist-info && \
-    pip install --no-cache-dir --no-compile --force-reinstall \
-      jaraco.context==6.1.0 wheel==0.46.2 && \
-    python -c "from importlib.metadata import version; assert version('jaraco.context') == '6.1.0'; assert version('wheel') == '0.46.2'"
+# Refresh setuptools and its vendored packages from the pinned requirements.
+RUN pip install --no-cache-dir --no-compile --force-reinstall \
+      setuptools==80.10.2 jaraco.context==6.1.0 wheel==0.46.2 && \
+    python -c "from importlib.metadata import version; from pathlib import Path; root=Path('/usr/local/lib/python3.11/site-packages/setuptools/_vendor'); assert version('setuptools') == '80.10.2'; assert version('jaraco.context') == '6.1.0'; assert version('wheel') == '0.46.2'; assert (root/'jaraco_context-6.1.0.dist-info').exists(); assert (root/'wheel-0.46.3.dist-info').exists(); assert not (root/'jaraco.context-5.3.0.dist-info').exists(); assert not (root/'wheel-0.45.1.dist-info').exists()"
 
 # Create a non-root user and ensure runtime directories exist
 RUN useradd -m -u 1000 appuser && \
