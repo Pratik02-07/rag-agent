@@ -32,12 +32,14 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# Remove vulnerable distributions from the base image before copying fixed versions.
-RUN pip uninstall -y jaraco.context wheel
-
 # Copy python libraries and binaries from builder
 COPY --from=builder /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
+
+# Ensure the final image has the patched distributions from requirements.txt.
+RUN pip install --no-cache-dir --no-compile --force-reinstall \
+      jaraco.context==6.1.0 wheel==0.46.2 && \
+    python -c "from importlib.metadata import version; assert version('jaraco.context') == '6.1.0'; assert version('wheel') == '0.46.2'"
 
 # Create a non-root user and ensure runtime directories exist
 RUN useradd -m -u 1000 appuser && \
