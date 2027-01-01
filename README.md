@@ -11,6 +11,7 @@ A full-stack application that enables users to upload PDF documents and interact
 - [Deployment architecture](#deployment-architecture)
   - [EC2 services](#ec2-services)
   - [Release and rollback](#release-and-rollback)
+- [Screenshots](#screenshots)
 - [Features](#features)
 - [Tech Stack](#tech-stack)
 - [Project Structure](#project-structure)
@@ -79,6 +80,23 @@ flowchart TD
     known -->|No| inspect["Deployment failed · inspect EC2"]
     recheck -->|No| inspect
 ```
+
+## Screenshots
+
+### PDF indexing on EC2
+
+The app indexed all five pages of `PreCAT_Syllabus.pdf` into 24 chunks. The chat
+panel shows the first question being processed.
+
+![RAG AI Agent showing the indexed PDF and a question in the chat panel](images/1.png)
+
+### GitHub Actions deployment
+
+[Workflow run #16](https://github.com/Pratik02-07/rag-agent/actions/runs/53020835107)
+published both Docker images and deployed commit `d6bd346` to EC2. The deployment
+passed its health checks.
+
+![GitHub Actions showing successful build-and-push and deploy-ec2 jobs](images/3.png)
 
 ## Features
 
